@@ -6,8 +6,9 @@ output is not read, so this program prints nothing.
 
 Per case, after dropping items heavier than W and items of value 0:
   * usable items all fit          -> their total value
-  * n * W <= 2,000,000            -> DP over capacities (list-comprehension
-                                     inner loop, one slice copy per item)
+  * n * W <= 2,000,000            -> SWAR-packed DP over capacities (one
+                                     Python big int holds dp[0..W] in lanes;
+                                     ~11 C-level big-int ops per item)
   * n * total value <= 2,000,000  -> DP over values (min weight per value)
   * n <= 30                       -> meet in the middle (dominated subsets
                                      pruned, binary search on the other half)
@@ -19,13 +20,37 @@ import os
 LIMIT = 2000000
 
 
-def _dp_capacity(items, W):
-    dp = [0] * (W + 1)
+def _dp_capacity(items, W, total_v):
+    # SWAR-packed DP over capacities. dp[0..W] is packed into one big int,
+    # one lane of F bits per capacity: B value bits + 1 guard bit on top.
+    # B = total_v.bit_length(), so every subset sum (< 2**B) fits in a lane.
+    # Per item the transition dp_new[j] = max(dp[j], dp[j-w] + v) is:
+    #   cand = ((dp + v*R) << w*F) & LANEMASK   (dp[j-w] + v in lane j)
+    #   d    = (dp | H) - cand                  (guard bit = 1 iff dp >= cand)
+    #   dp   = (dp & m) | (cand & ~m)           (lane-wise max)
+    # where R has a 1 in every lane's LSB, H has every lane's guard bit, and
+    # m expands d's guard bits to whole lanes. Correctness hinges on two
+    # facts, both true here:
+    #   * dp[j] + v <= total_v for every lane (the subset behind dp[j] plus
+    #     this not-yet-used item is a valid subset), so the lane sums in
+    #     dp + v*R never carry into a guard bit or the next lane.
+    #   * In (dp | H) - cand the guard bit of the minuend is 1 and of the
+    #     subtrahend 0, so a borrow from a lane's value bits is absorbed by
+    #     its own guard bit and never crosses into the next lane.
+    B = total_v.bit_length() or 1
+    F = B + 1
+    lanes = W + 1
+    R = ((1 << (F * lanes)) - 1) // ((1 << F) - 1)
+    H = R << B
+    M1 = (1 << F) - 1
+    LANEMASK = (1 << (F * lanes)) - 1
+    dp = 0
     for w, v in items:
-        # RHS is built fully before the slice assignment, so dp on the
-        # right is the previous row: dp_new[w+i] = max(dp[w+i], dp[i]+v).
-        dp[w:] = [a if a >= b + v else b + v for a, b in zip(dp[w:], dp)]
-    return dp[W]
+        cand = ((dp + v * R) << (w * F)) & LANEMASK
+        d = (dp | H) - cand
+        m = ((d & H) >> B) * M1
+        dp = (dp & m) | (cand & ~m)
+    return (dp >> (W * F)) & ((1 << B) - 1)
 
 
 def _dp_value(items, W, total_v):
@@ -100,7 +125,7 @@ def _solve_case(items, W):
     cost_cap = n * W
     cost_val = n * total_v
     if cost_cap <= LIMIT and cost_cap <= cost_val:
-        return _dp_capacity(usable, W)
+        return _dp_capacity(usable, W, total_v)
     if cost_val <= LIMIT:
         return _dp_value(usable, W, total_v)
     if n <= 30:
